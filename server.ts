@@ -284,7 +284,14 @@ function normalizeBriefTextField(
   }
   if (Array.isArray(value)) {
     const items = value
-      .map((entry) => (isNonEmptyString(entry) ? entry.trim() : ""))
+      .map((entry) => {
+        if (isNonEmptyString(entry)) return entry.trim();
+        if (entry && typeof entry === "object") {
+          const firstStr = Object.values(entry).find((v) => isNonEmptyString(v));
+          return isNonEmptyString(firstStr) ? firstStr.trim() : "";
+        }
+        return "";
+      })
       .filter((entry) => entry.length > 0);
     if (items.length === 0) return "";
     if (style === "bullets") {
@@ -300,6 +307,20 @@ function normalizeBriefTextField(
         .join("\n");
     }
     return items.join("\n");
+  }
+  return "";
+}
+
+function pickBriefField(
+  raw: Record<string, unknown>,
+  keys: string[],
+  style: "plain" | "bullets" | "numbered" = "plain"
+): string {
+  for (const key of keys) {
+    if (key in raw) {
+      const normalized = normalizeBriefTextField(raw[key], style);
+      if (normalized) return normalized;
+    }
   }
   return "";
 }
@@ -414,27 +435,33 @@ function validateAndNormalizeAnalysis(
 
   const data = raw as Record<string, unknown>;
 
-  const rawConfirmed = data.confirmedRequirements;
-  const rawMissing = data.missingDetails ?? data.missingOrUnclearDetails;
-  const rawQuestions = data.clientQuestions ?? data.questionsToAskClient;
-  const rawBrief = data.projectBrief ?? data.structuredProjectBrief;
+  const rawConfirmed =
+    data.confirmedRequirements ?? data.confirmed_requirements;
+  const rawMissing =
+    data.missingDetails ?? data.missing_details ?? data.missingOrUnclearDetails;
+  const rawQuestions =
+    data.clientQuestions ?? data.client_questions ?? data.questionsToAskClient;
+  let rawBrief =
+    data.projectBrief ?? data.project_brief ?? data.structuredProjectBrief;
+
+  if (typeof rawBrief === "string") {
+    try {
+      rawBrief = JSON.parse(stripMarkdownCodeFences(rawBrief));
+    } catch {
+      rawBrief = {};
+    }
+  }
 
   if (
     !Array.isArray(rawConfirmed) ||
     !Array.isArray(rawMissing) ||
-    !Array.isArray(rawQuestions) ||
-    !rawBrief ||
-    typeof rawBrief !== "object" ||
-    Array.isArray(rawBrief)
+    !Array.isArray(rawQuestions)
   ) {
-    console.error("[BriefBridge] Model response missing expected top-level keys:", {
+    console.error("[BriefBridge] Model response missing expected array keys:", {
       receivedKeys: Object.keys(data),
       hasConfirmedRequirements: Array.isArray(rawConfirmed),
       hasMissingDetails: Array.isArray(rawMissing),
       hasClientQuestions: Array.isArray(rawQuestions),
-      hasProjectBrief: Boolean(
-        rawBrief && typeof rawBrief === "object" && !Array.isArray(rawBrief)
-      ),
     });
     throw new Error(
       "Model response was missing one or more required brief sections."
@@ -532,7 +559,11 @@ function validateAndNormalizeAnalysis(
     );
   }
 
-  const briefRaw = rawBrief as Record<string, unknown>;
+  const briefRaw =
+    rawBrief && typeof rawBrief === "object" && !Array.isArray(rawBrief)
+      ? (rawBrief as Record<string, unknown>)
+      : {};
+
   const fallbackBrief = buildFallbackBriefSections(
     requestText,
     confirmedRequirements,
@@ -542,33 +573,50 @@ function validateAndNormalizeAnalysis(
 
   const projectBrief: StructuredProjectBrief = {
     projectTitle:
-      normalizeBriefTextField(briefRaw.projectTitle ?? briefRaw.title) ||
+      pickBriefField(briefRaw, ["projectTitle", "project_title", "title"]) ||
       fallbackBrief.projectTitle,
     executiveSummary:
-      normalizeBriefTextField(
-        briefRaw.executiveSummary ?? briefRaw.summary
-      ) || fallbackBrief.executiveSummary,
+      pickBriefField(briefRaw, [
+        "executiveSummary",
+        "executive_summary",
+        "summary",
+      ]) || fallbackBrief.executiveSummary,
     confirmedScope:
-      normalizeBriefTextField(
-        briefRaw.confirmedScope ?? briefRaw.scope,
+      pickBriefField(
+        briefRaw,
+        ["confirmedScope", "confirmed_scope", "scope"],
         "bullets"
       ) || fallbackBrief.confirmedScope,
     openUnknownsAndConstraints:
-      normalizeBriefTextField(
-        briefRaw.openUnknownsAndConstraints ??
-          briefRaw.unknowns ??
-          briefRaw.constraints,
+      pickBriefField(
+        briefRaw,
+        [
+          "openUnknownsAndConstraints",
+          "open_unknowns_and_constraints",
+          "openUnknowns",
+          "open_unknowns",
+          "unknowns",
+          "constraints",
+        ],
         "bullets"
       ) || fallbackBrief.openUnknownsAndConstraints,
     targetAudienceAndStakeholders:
-      normalizeBriefTextField(
-        briefRaw.targetAudienceAndStakeholders ??
-          briefRaw.targetAudience ??
-          briefRaw.stakeholders
-      ) || fallbackBrief.targetAudienceAndStakeholders,
+      pickBriefField(briefRaw, [
+        "targetAudienceAndStakeholders",
+        "target_audience_and_stakeholders",
+        "targetAudience",
+        "target_audience",
+        "stakeholders",
+      ]) || fallbackBrief.targetAudienceAndStakeholders,
     recommendedNextSteps:
-      normalizeBriefTextField(
-        briefRaw.recommendedNextSteps ?? briefRaw.nextSteps,
+      pickBriefField(
+        briefRaw,
+        [
+          "recommendedNextSteps",
+          "recommended_next_steps",
+          "nextSteps",
+          "next_steps",
+        ],
         "numbered"
       ) || fallbackBrief.recommendedNextSteps,
   };
