@@ -9,6 +9,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import {
   GoogleGenAI,
+  ThinkingLevel,
   Type,
   type GenerateContentResponse,
 } from "@google/genai";
@@ -125,36 +126,37 @@ const BRIEF_RESPONSE_SCHEMA = {
     projectBrief: {
       type: Type.OBJECT,
       description:
-        "A clean, factual project brief based strictly on the client's stated information plus explicit placeholders for unknowns.",
+        "A clean, factual project brief with all six sections populated strictly from the client's request and identified missing details.",
       properties: {
         projectTitle: {
           type: Type.STRING,
-          description: "Concise, descriptive project title.",
+          description:
+            "Concise, specific project title derived directly from the client's request.",
         },
         executiveSummary: {
           type: Type.STRING,
           description:
-            "2-3 sentence summary grounded only in what the client asked for.",
+            "2-3 sentence summary based strictly on the client's stated goals and requirements.",
         },
         confirmedScope: {
           type: Type.STRING,
           description:
-            "Bullet-pointed list (using •) of explicitly confirmed scope items.",
+            "Bullet-pointed list (using •) containing ONLY explicitly confirmed requirements from the client's input.",
         },
         openUnknownsAndConstraints: {
           type: Type.STRING,
           description:
-            "Bullet-pointed list (using •) of unconfirmed areas prefixed with [To be confirmed].",
+            "Bullet-pointed list (using •) summarizing the missing or unclear details prefixed with [To be confirmed].",
         },
         targetAudienceAndStakeholders: {
           type: Type.STRING,
           description:
-            "Users and stakeholders mentioned in the request, noting any unstated audience details.",
+            "Target audience and stakeholders ONLY if explicitly supported by the client input; otherwise clearly state 'Unspecified in client request'.",
         },
         recommendedNextSteps: {
           type: Type.STRING,
           description:
-            "Numbered list (1., 2., 3.) of immediate discovery next steps.",
+            "Numbered list (1., 2., 3.) of practical immediate next steps based on the discovery gaps and questions.",
         },
       },
       required: [
@@ -186,7 +188,13 @@ STRICT RULES:
    - If the client expresses uncertainty (e.g., "not sure about budget", "maybe launch in fall"), treat the uncertainty itself as a missing detail rather than a firm commitment.
 4. "missingDetails" must identify concrete ambiguities and omissions (such as exact timeline, budget, technical integrations, compliance, success criteria, ownership, or content readiness) without guessing answers.
 5. "clientQuestions" must provide 4 to 7 clear, concise, non-jargon clarification questions directly tied to the missing details, with priority set strictly to "High" or "Medium".
-6. "projectBrief" must remain strictly grounded in confirmed facts under "confirmedScope" and explicitly list unconfirmed items under "openUnknownsAndConstraints" prefixed with "[To be confirmed]".
+6. "projectBrief" MUST populate ALL SIX fields with actual non-empty text (never empty strings):
+   - "projectTitle": Concise title derived directly from the client's request.
+   - "executiveSummary": 2-3 factual sentences summarizing only what the client asked for.
+   - "confirmedScope": Bullet-pointed list (using •) derived strictly from confirmedRequirements.
+   - "openUnknownsAndConstraints": Bullet-pointed list (using •) derived from missingDetails, each prefixed with "[To be confirmed]".
+   - "targetAudienceAndStakeholders": Mention target users/stakeholders ONLY if supported by the client input; otherwise explicitly write "Unspecified in client request — confirm target audience and key stakeholders during discovery."
+   - "recommendedNextSteps": Numbered list (1., 2., 3.) of practical discovery actions tied to the open questions and gaps.
 7. Keep all copy crisp, professional, and ready to share with a delivery team or client.`;
 
 function isNonEmptyString(value: unknown): value is string {
@@ -261,7 +269,142 @@ function parseGeminiJson(rawText: string): unknown {
   }
 }
 
-function validateAndNormalizeAnalysis(raw: unknown): BriefAnalysisResult {
+function normalizeBriefTextField(
+  value: unknown,
+  style: "plain" | "bullets" | "numbered" = "plain"
+): string {
+  if (isNonEmptyString(value)) {
+    let text = value.trim();
+    if (style === "bullets") {
+      text = text.replace(/\s+•\s+/g, "\n• ");
+    } else if (style === "numbered") {
+      text = text.replace(/\s+(?=\d+\.\s)/g, "\n");
+    }
+    return text;
+  }
+  if (Array.isArray(value)) {
+    const items = value
+      .map((entry) => (isNonEmptyString(entry) ? entry.trim() : ""))
+      .filter((entry) => entry.length > 0);
+    if (items.length === 0) return "";
+    if (style === "bullets") {
+      return items
+        .map((item) => (item.startsWith("•") || item.startsWith("-") ? item : `• ${item}`))
+        .join("\n");
+    }
+    if (style === "numbered") {
+      return items
+        .map((item, idx) =>
+          /^\d+[.)]\s/.test(item) ? item : `${idx + 1}. ${item}`
+        )
+        .join("\n");
+    }
+    return items.join("\n");
+  }
+  return "";
+}
+
+function deriveTitleFromRequest(requestText: string): string {
+  const cleaned = requestText
+    .replace(/\s+/g, " ")
+    .replace(/^(hi|hello|hey)(\s+team)?[,!.\s]+/i, "")
+    .replace(
+      /^(we\s+need(\s+to)?|i\s+need(\s+to)?|looking\s+to\s+build|looking\s+for|we\s+want(\s+to)?|need)\s+(a|an|to)?\s*/i,
+      ""
+    )
+    .trim();
+
+  const firstClause = cleaned.split(/[.!?\n]/)[0]?.trim() || cleaned;
+  const words = firstClause.split(/\s+/).slice(0, 10);
+  const title = words.join(" ").replace(/[,:;.\-]+$/, "").trim();
+  if (title.length >= 6) {
+    return title.charAt(0).toUpperCase() + title.slice(1);
+  }
+  return "Client Project Discovery Brief";
+}
+
+function detectAudienceFromText(requestText: string): string {
+  const patterns: Array<{ regex: RegExp; label: string }> = [
+    { regex: /\bcustomers?\b/i, label: "Customers" },
+    { regex: /\bbuyers?\b|\bwholesalers?\b/i, label: "Buyers / Wholesalers" },
+    { regex: /\bpatients?\b/i, label: "Patients" },
+    { regex: /\bclients?\b/i, label: "Clients" },
+    { regex: /\bstudents?\b|\blearners?\b/i, label: "Students / Learners" },
+    { regex: /\bmembers?\b|\bsubscribers?\b/i, label: "Members / Subscribers" },
+    { regex: /\bvisitors?\b|\bguests?\b/i, label: "Website Visitors" },
+    { regex: /\bstaff\b|\bemployees?\b|\bfront desk\b|\bteam\b/i, label: "Internal Staff / Team" },
+    { regex: /\bexecutives?\b|\bleadership\b|\bboard\b|\bmanagers?\b|\bdepartment leads?\b/i, label: "Leadership / Department Leads" },
+    { regex: /\bsales\s+reps?\b/i, label: "Sales Representatives" },
+    { regex: /\badmins?\b|\badministrators?\b/i, label: "Administrators" },
+  ];
+
+  const found = patterns
+    .filter((entry) => entry.regex.test(requestText))
+    .map((entry) => entry.label);
+
+  if (found.length === 0) {
+    return "Unspecified in client request — confirm target audience and key stakeholders during discovery.";
+  }
+
+  return `Explicitly referenced in client request: ${found.join(", ")}. Confirm any additional roles or approval stakeholders during discovery.`;
+}
+
+function buildFallbackBriefSections(
+  requestText: string,
+  confirmedRequirements: ConfirmedRequirement[],
+  missingDetails: MissingDetail[],
+  clientQuestions: ClarificationQuestion[]
+): StructuredProjectBrief {
+  const projectTitle = deriveTitleFromRequest(requestText);
+
+  const statedItems = confirmedRequirements.map((item) =>
+    item.requirement.replace(/^Client explicitly stated:\s*/i, "").replace(/\.$/, "")
+  );
+
+  const executiveSummary =
+    statedItems.length > 0
+      ? `The client requested a project covering ${statedItems.slice(0, 2).join("; ").toLowerCase()}. This brief captures only explicitly stated requirements while flagging ${missingDetails.length} open details for discovery before scoping.`
+      : "Initial discovery brief based on the client's submitted note. Key goals, constraints, and technical details remain to be confirmed prior to execution.";
+
+  const confirmedScope =
+    statedItems.length > 0
+      ? statedItems.map((item) => `• ${item}`).join("\n")
+      : "• No concrete scope items confirmed yet; client request requires initial scoping clarification.";
+
+  const openUnknownsAndConstraints =
+    missingDetails.length > 0
+      ? missingDetails
+          .map((gap) => `• [To be confirmed] ${gap.area}: ${gap.detail}`)
+          .join("\n")
+      : "• [To be confirmed] Target timeline, budget range, and technical constraints.";
+
+  const targetAudienceAndStakeholders = detectAudienceFromText(requestText);
+
+  const topQuestions = clientQuestions.slice(0, 2).map((q) => q.question);
+  const recommendedNextSteps = [
+    topQuestions.length > 0
+      ? `1. Send the ${clientQuestions.length} clarification questions to the client (starting with: "${topQuestions[0]}").`
+      : "1. Schedule a discovery call to clarify open scope and timeline questions.",
+    missingDetails.length > 0
+      ? `2. Confirm the primary open unknowns (${missingDetails.slice(0, 2).map((g) => g.area).join(" and ")}) before finalizing estimates.`
+      : "2. Confirm budget, launch deadline, and technical dependencies.",
+    "3. Review and lock the updated scope brief with stakeholders prior to design or development.",
+  ].join("\n");
+
+  return {
+    projectTitle,
+    executiveSummary,
+    confirmedScope,
+    openUnknownsAndConstraints,
+    targetAudienceAndStakeholders,
+    recommendedNextSteps,
+  };
+}
+
+function validateAndNormalizeAnalysis(
+  raw: unknown,
+  requestText = ""
+): BriefAnalysisResult {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     console.error("[BriefBridge] Parsed Gemini payload is not an object:", {
       payloadType: Array.isArray(raw) ? "array" : typeof raw,
@@ -378,49 +521,57 @@ function validateAndNormalizeAnalysis(raw: unknown): BriefAnalysisResult {
     })
     .filter((item): item is ClarificationQuestion => item !== null);
 
-  const briefRaw = rawBrief as Record<string, unknown>;
-  const projectBrief: StructuredProjectBrief = {
-    projectTitle: isNonEmptyString(briefRaw.projectTitle)
-      ? briefRaw.projectTitle.trim()
-      : "Client Project Discovery Brief",
-    executiveSummary: isNonEmptyString(briefRaw.executiveSummary)
-      ? briefRaw.executiveSummary.trim()
-      : "",
-    confirmedScope: isNonEmptyString(briefRaw.confirmedScope)
-      ? briefRaw.confirmedScope.trim()
-      : "",
-    openUnknownsAndConstraints: isNonEmptyString(
-      briefRaw.openUnknownsAndConstraints
-    )
-      ? briefRaw.openUnknownsAndConstraints.trim()
-      : "",
-    targetAudienceAndStakeholders: isNonEmptyString(
-      briefRaw.targetAudienceAndStakeholders
-    )
-      ? briefRaw.targetAudienceAndStakeholders.trim()
-      : "To be confirmed during client discovery.",
-    recommendedNextSteps: isNonEmptyString(briefRaw.recommendedNextSteps)
-      ? briefRaw.recommendedNextSteps.trim()
-      : "1. Review clarification questions with the client.\n2. Confirm scope boundaries and target timeline.",
-  };
-
-  if (
-    missingDetails.length === 0 ||
-    clientQuestions.length === 0 ||
-    !projectBrief.executiveSummary ||
-    !projectBrief.confirmedScope
-  ) {
-    console.error("[BriefBridge] Normalized Gemini payload had empty required content:", {
+  if (missingDetails.length === 0 || clientQuestions.length === 0) {
+    console.error("[BriefBridge] Normalized Gemini payload had empty analysis arrays:", {
       confirmedCount: confirmedRequirements.length,
       missingCount: missingDetails.length,
       questionsCount: clientQuestions.length,
-      hasExecutiveSummary: Boolean(projectBrief.executiveSummary),
-      hasConfirmedScope: Boolean(projectBrief.confirmedScope),
     });
     throw new Error(
       "Model response returned incomplete brief fields. Please try analyzing again."
     );
   }
+
+  const briefRaw = rawBrief as Record<string, unknown>;
+  const fallbackBrief = buildFallbackBriefSections(
+    requestText,
+    confirmedRequirements,
+    missingDetails,
+    clientQuestions
+  );
+
+  const projectBrief: StructuredProjectBrief = {
+    projectTitle:
+      normalizeBriefTextField(briefRaw.projectTitle ?? briefRaw.title) ||
+      fallbackBrief.projectTitle,
+    executiveSummary:
+      normalizeBriefTextField(
+        briefRaw.executiveSummary ?? briefRaw.summary
+      ) || fallbackBrief.executiveSummary,
+    confirmedScope:
+      normalizeBriefTextField(
+        briefRaw.confirmedScope ?? briefRaw.scope,
+        "bullets"
+      ) || fallbackBrief.confirmedScope,
+    openUnknownsAndConstraints:
+      normalizeBriefTextField(
+        briefRaw.openUnknownsAndConstraints ??
+          briefRaw.unknowns ??
+          briefRaw.constraints,
+        "bullets"
+      ) || fallbackBrief.openUnknownsAndConstraints,
+    targetAudienceAndStakeholders:
+      normalizeBriefTextField(
+        briefRaw.targetAudienceAndStakeholders ??
+          briefRaw.targetAudience ??
+          briefRaw.stakeholders
+      ) || fallbackBrief.targetAudienceAndStakeholders,
+    recommendedNextSteps:
+      normalizeBriefTextField(
+        briefRaw.recommendedNextSteps ?? briefRaw.nextSteps,
+        "numbered"
+      ) || fallbackBrief.recommendedNextSteps,
+  };
 
   return {
     confirmedRequirements,
@@ -441,21 +592,34 @@ function buildDemoAnalysis(requestText: string): BriefAnalysisResult {
   }
 
   // Deterministic grounded extraction for custom text when running in Demo Mode
-  const sentences = requestText
+  const allSentences = requestText
     .split(/(?<=[.!?])\s+|\n+/)
     .map((s) => s.trim())
-    .filter((s) => s.length >= 10)
-    .slice(0, 5);
+    .filter((s) => s.length >= 10);
+
+  const uncertaintyPattern =
+    /\b(not sure|unsure|haven't decided|don't know|maybe|undecided|unclear|tbd)\b/i;
+
+  const confirmedSentences = allSentences
+    .filter((s) => !uncertaintyPattern.test(s))
+    .slice(0, 6);
 
   const confirmedRequirements: ConfirmedRequirement[] =
-    sentences.length > 0
-      ? sentences.map((sentence) => ({
-          requirement: `Client explicitly stated: ${sentence.replace(/[.!?]+$/, "")}.`,
-          sourceQuote:
-            sentence.length > 110
-              ? `${sentence.slice(0, 107)}...`
-              : sentence,
-        }))
+    confirmedSentences.length > 0
+      ? confirmedSentences.map((sentence) => {
+          const cleanedSentence = sentence
+            .replace(/^(hi|hello|hey)(\s+team)?[,!.\s]+/i, "")
+            .trim();
+          const formatted =
+            cleanedSentence.charAt(0).toUpperCase() + cleanedSentence.slice(1);
+          return {
+            requirement: formatted.replace(/[.!?]+$/, "") + ".",
+            sourceQuote:
+              sentence.length > 120
+                ? `${sentence.slice(0, 117)}...`
+                : sentence,
+          };
+        })
       : [
           {
             requirement: "Client submitted an initial exploratory project note.",
@@ -465,87 +629,76 @@ function buildDemoAnalysis(requestText: string): BriefAnalysisResult {
 
   const missingDetails: MissingDetail[] = [
     {
-      area: "Target Timeline & Milestones",
+      area: "Target Timeline & Launch Date",
       detail:
-        "No concrete launch date, review checkpoints, or phasing expectations are confirmed.",
-      impact: "Prevents building an accurate delivery schedule or staffing plan.",
+        "No concrete launch date, review checkpoints, or milestone dates are confirmed in the request.",
+      impact: "Prevents building an accurate delivery schedule or launch plan.",
     },
     {
       area: "Budget & Commercial Constraints",
       detail:
-        "Approved budget range or fixed-bid vs. phased investment limits are not specified.",
+        "Approved budget range or investment boundaries are not specified.",
       impact:
-        "Determines build vs. buy recommendations and overall feature prioritization.",
+        "Determines platform choices, custom development scope, and phasing options.",
     },
     {
-      area: "Technical & Integration Boundaries",
+      area: "Technical, Content & Integration Needs",
       detail:
-        "Existing systems, hosting preferences, authentication, and data migration needs are unspecified.",
-      impact: "Directly governs architecture, security model, and QA effort.",
+        "Specific platform preferences, payment/ordering tools, and existing content or branding assets are unstated.",
+      impact: "Directly governs architecture, third-party setup, and QA effort.",
     },
     {
-      area: "Measurable Success Criteria",
+      area: "Success Criteria & Ownership",
       detail:
-        "No target KPIs or acceptance criteria are defined for project sign-off.",
-      impact: "Creates risk of misaligned expectations at final handoff.",
+        "No measurable launch goals or internal sign-off owners are specified.",
+      impact: "Creates risk of misaligned expectations during review and handoff.",
     },
   ];
 
   const clientQuestions: ClarificationQuestion[] = [
     {
       question:
-        "What is your target launch window or hard external deadline, and is a phased rollout an option?",
+        "What is your target launch window or hard deadline, and is a phased rollout an option?",
       reason: "Aligns scope against realistic delivery milestones.",
       priority: "High",
     },
     {
-      question: "What budget range has been allocated for this initiative?",
-      reason: "Frames architecture and third-party tool choices early.",
+      question: "What budget range has been allocated for this project?",
+      reason: "Frames platform and architecture decisions early.",
       priority: "High",
     },
     {
       question:
-        "Which existing tools, databases, or platforms must this solution connect with on day one?",
-      reason: "Identifies integration dependencies and potential API bottlenecks.",
+        "Which existing tools, payment processors, or systems must this solution connect with?",
+      reason: "Identifies integration dependencies and technical requirements.",
       priority: "High",
     },
     {
       question:
-        "Who are the primary end users and internal decision-makers who will review and approve deliverables?",
-      reason: "Clarifies user personas and stakeholder sign-off ownership.",
+        "Who are the primary end users and internal stakeholders who will manage updates or approve deliverables?",
+      reason: "Clarifies user workflows and stakeholder sign-off ownership.",
       priority: "Medium",
     },
     {
       question:
-        "How will your team measure whether this project is successful 90 days after launch?",
-      reason: "Establishes concrete acceptance criteria.",
+        "What content, branding assets, or product details do you already have ready versus needing created?",
+      reason: "Establishes content readiness and design scope.",
       priority: "Medium",
     },
   ];
 
-  const bulletScope = confirmedRequirements
-    .map(
-      (item) =>
-        `• ${item.requirement.replace(/^Client explicitly stated:\s*/i, "")}`
-    )
-    .join("\n");
+  const projectBrief = buildFallbackBriefSections(
+    requestText,
+    confirmedRequirements,
+    missingDetails,
+    clientQuestions
+  );
 
   return {
     confirmedRequirements,
     missingDetails,
     clientQuestions,
-    projectBrief: {
-      projectTitle: "Sample Discovery Project Brief (Demo Mode)",
-      executiveSummary:
-        "Initial structured brief generated in Demo Mode from the submitted client note. Confirmed statements are preserved verbatim below, while unstated timeline, budget, and technical details are flagged for discovery.",
-      confirmedScope: bulletScope,
-      openUnknownsAndConstraints:
-        "• [To be confirmed] Target launch date and milestone cadence\n• [To be confirmed] Budget range and phasing boundaries\n• [To be confirmed] Required third-party integrations and hosting environment\n• [To be confirmed] Quantitative success metrics and sign-off owners",
-      targetAudienceAndStakeholders:
-        "Primary End Users & Approvers: [To be confirmed during client discovery call].",
-      recommendedNextSteps:
-        "1. Share the clarification questions above with the client prior to estimating.\n2. Confirm technical dependencies and mandatory launch deadlines.\n3. Lock confirmed v1 scope before moving into design or engineering.",
-    },
+    projectBrief,
   };
 }
 
@@ -625,6 +778,9 @@ async function analyzeWithGemini(
           systemInstruction: SYSTEM_INSTRUCTION,
           responseMimeType: "application/json",
           responseSchema: BRIEF_RESPONSE_SCHEMA,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
         },
       });
 
@@ -638,7 +794,7 @@ async function analyzeWithGemini(
       }
 
       const parsed = parseGeminiJson(rawText);
-      return validateAndNormalizeAnalysis(parsed);
+      return validateAndNormalizeAnalysis(parsed, requestText);
     } catch (err) {
       lastError = err;
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -773,7 +929,7 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, "dist");
     app.use(express.static(distDir));
-    app.get("*", (_req, res) => {
+    app.get("/{*splat}", (_req, res) => {
       const indexFile = path.join(distDir, "index.html");
       if (fs.existsSync(indexFile)) {
         res.sendFile(indexFile);

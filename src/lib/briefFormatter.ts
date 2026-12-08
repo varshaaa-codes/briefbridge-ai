@@ -4,7 +4,8 @@ export function formatStructuredBriefAsText(
   brief: StructuredProjectBrief
 ): string {
   const sections = [
-    `PROJECT BRIEF: ${brief.projectTitle.trim() || "Untitled Project"}`,
+    "PROJECT BRIEF",
+    `Project Title: ${brief.projectTitle.trim() || "Untitled Project"}`,
     "",
     "1. EXECUTIVE SUMMARY",
     brief.executiveSummary.trim(),
